@@ -414,6 +414,8 @@ class CompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    # Runtime control vector preset name (or null to force unmodified stock)
+    control_vector: Optional[str] = None
     # Priority for the request
     priority: Optional[int] = None
 
@@ -1171,6 +1173,8 @@ class ChatCompletionRequest(PDRoutingFields):
     extra_key: Optional[Union[List[str], str]] = None
     # Cache salt for request caching
     cache_salt: Optional[Union[List[str], str]] = None
+    # Runtime control vector preset name (or null to force unmodified stock)
+    control_vector: Optional[str] = None
     # Priority for the request
     priority: Optional[int] = None
 

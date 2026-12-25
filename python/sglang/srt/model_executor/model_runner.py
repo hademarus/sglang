@@ -1722,6 +1722,23 @@ class ModelRunner:
         )
 
         self.dtype = self.model_config.dtype
+        self.control_vector_runtime = None
+        if not self.is_draft_worker:
+            from sglang.srt.control_vector import (
+                ControlVectorRuntime,
+                init_registry_from_env_and_args,
+            )
+
+            serving_cfg = get_serving()
+            cv_reg = init_registry_from_env_and_args(
+                control_vectors=getattr(serving_cfg, "control_vector", None),
+                default_control_vector=getattr(serving_cfg, "default_control_vector", None),
+                expected_hidden_size=getattr(self.model_config, "hidden_size", None),
+                num_layers=getattr(self.model_config, "num_hidden_layers", None),
+            )
+            self.control_vector_runtime = ControlVectorRuntime(
+                self.model, cv_reg, device=self.device
+            )
 
         after_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
         self.weight_load_mem_usage = before_avail_memory - after_avail_memory
@@ -2392,6 +2409,8 @@ class ModelRunner:
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
+        if getattr(self, "control_vector_runtime", None) is not None:
+            self.control_vector_runtime.prepare_forward(forward_batch)
         if has_forward_context():
             ctx_mgr = forward_context(
                 get_forward_context(), forward_batch=forward_batch

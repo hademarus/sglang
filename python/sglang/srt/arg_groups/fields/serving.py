@@ -335,3 +335,15 @@ class Serving(msgspec.Struct):
     disable_tokenizer_batch_decode: A[
         bool, "Disable batch decoding when decoding multiple completions."
     ] = False
+
+    # -------------------------------------------------------------------------
+    # Runtime control vectors (GLP v1-v6 & additive GGUF)
+    # -------------------------------------------------------------------------
+    control_vector: A[
+        Optional[List[str]],
+        "Named runtime control vectors as NAME=PATH entries (GLP v1-v6 or additive GGUF).",
+    ] = None
+    default_control_vector: A[
+        Optional[str],
+        "Optional default registered control vector preset for OpenAI inference routes.",
+    ] = None

@@ -2157,7 +2157,35 @@ async def available_models():
         for _, lora_ref in lora_registry.get_all_adapters().items():
             model_cards.append(_lora_model_card(lora_ref, served_model_names[0]))
 
+    # Add registered control-vector model aliases (`<model>@<preset>` and `<model>@stock`)
+    from sglang.srt.control_vector import get_global_control_vector_registry
+
+    cv_reg = get_global_control_vector_registry()
+    base_name = served_model_names[0]
+    max_len = _global_state.tokenizer_manager.model_config.context_len
+    for info in cv_reg.list_infos(model_id=base_name):
+        alias_id = info.get("model_alias")
+        if alias_id:
+            model_cards.append(ModelCard(id=alias_id, root=base_name, max_model_len=max_len))
+    if cv_reg.default_control_vector:
+        model_cards.append(
+            ModelCard(id=f"{base_name}@stock", root=base_name, max_model_len=max_len)
+        )
+
     return ModelList(data=model_cards)
+
+
+@app.get("/v1/control_vectors", response_class=ORJSONResponse)
+async def list_control_vectors():
+    """List registered Tier 1 runtime control vectors."""
+    from sglang.srt.control_vector import get_global_control_vector_registry
+
+    cv_reg = get_global_control_vector_registry()
+    base_name = _global_state.tokenizer_manager.served_model_name
+    return {
+        "default_control_vector": cv_reg.default_control_vector,
+        "control_vectors": cv_reg.list_infos(model_id=base_name),
+    }
 
 
 @app.get("/v1/models/{model:path}", response_class=ORJSONResponse)

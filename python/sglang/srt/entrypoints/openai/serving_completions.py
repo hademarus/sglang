@@ -112,6 +112,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         )
 
         # Resolve LoRA adapter from model parameter or explicit lora_path
+        effective_cache_salt = self._resolve_control_vector_salt(request)
         lora_path = self._resolve_lora_path(request.model, request.lora_path)
 
         adapted_request = GenerateReqInput(
@@ -135,7 +136,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
             rid=request.rid,
             session_id=request.session_id,
             extra_key=request.extra_key,
-            cache_salt=request.cache_salt,
+            cache_salt=effective_cache_salt,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
             custom_labels=custom_labels,

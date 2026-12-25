@@ -668,6 +668,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
     rids: Optional[List[str]] = None
+    # Per-request control-vector cache salts and prompt lengths
+    control_vector_salts: Optional[List[Optional[str]]] = None
+    req_prompt_lens: Optional[List[int]] = None
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
@@ -1209,6 +1212,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            control_vector_salts=[getattr(req, "cache_salt", None) for req in batch.reqs],
+            req_prompt_lens=[
+                len(req.origin_input_ids) if getattr(req, "origin_input_ids", None) else 0
+                for req in batch.reqs
+            ],
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None

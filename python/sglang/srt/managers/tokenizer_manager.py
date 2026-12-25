@@ -874,6 +874,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_path = get_model().model_path
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
+        from sglang.srt.control_vector import init_registry_from_env_and_args
+
+        serving_cfg = get_serving()
+        init_registry_from_env_and_args(
+            control_vectors=getattr(serving_cfg, "control_vector", None),
+            default_control_vector=getattr(serving_cfg, "default_control_vector", None),
+            expected_hidden_size=getattr(self.model_config, "hidden_size", None),
+            num_layers=getattr(self.model_config, "num_hidden_layers", None),
+        )
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
         self.decision_packing_error = (

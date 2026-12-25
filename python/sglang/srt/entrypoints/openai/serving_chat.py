@@ -1838,7 +1838,7 @@ class OpenAIServingChat(OpenAIServingBase):
             rid=request.rid,
             session_id=request.session_id,
             extra_key=request.extra_key,
-            cache_salt=request.cache_salt,
+            cache_salt=self._resolve_control_vector_salt(request),
             require_reasoning=processed_messages.require_reasoning,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),

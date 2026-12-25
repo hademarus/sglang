@@ -107,6 +107,47 @@ class OpenAIServingBase(ABC):
         # Fall back to explicit lora_path
         return explicit_lora_path
 
+    def _resolve_control_vector_salt(self, request: OpenAIServingRequest) -> Optional[Union[List[str], str]]:
+        """Resolve per-request control_vector / `<model>@<preset>` alias and return effective cache_salt."""
+        from sglang.srt.control_vector import (
+            ControlVectorError,
+            encode_control_vector_salt,
+            get_global_control_vector_registry,
+        )
+
+        registry = get_global_control_vector_registry()
+        served_model = self.tokenizer_manager.served_model_name
+        fields_set = getattr(request, "model_fields_set", set())
+        cv_provided = "control_vector" in fields_set
+        explicit_cv = getattr(request, "control_vector", None)
+        user_salt = getattr(request, "cache_salt", None)
+        req_model = getattr(request, "model", served_model) or served_model
+
+        try:
+            base_model, cv, alpha_ov = registry.resolve_request(
+                model=req_model,
+                served_model_name=served_model,
+                explicit_control_vector=explicit_cv,
+                control_vector_provided=cv_provided,
+            )
+        except ControlVectorError as exc:
+            raise ValueError(str(exc)) from exc
+
+        if base_model != req_model and hasattr(request, "model"):
+            request.model = base_model
+        if cv is None:
+            return user_salt
+        if isinstance(user_salt, list):
+            return [
+                encode_control_vector_salt(
+                    cv.name, cv.runtime_digest, alpha_override=alpha_ov, user_salt=s
+                )
+                for s in user_salt
+            ]
+        return encode_control_vector_salt(
+            cv.name, cv.runtime_digest, alpha_override=alpha_ov, user_salt=user_salt
+        )
+
     async def handle_request(
         self, request: OpenAIServingRequest, raw_request: Request
     ) -> Union[Any, StreamingResponse, ErrorResponse]:
