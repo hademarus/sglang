@@ -1739,6 +1739,11 @@ class ModelRunner:
             self.control_vector_runtime = ControlVectorRuntime(
                 self.model, cv_reg, device=self.device
             )
+            from sglang.srt.diagnostics import DiagnosticsEngine
+
+            self.diagnostics_engine = DiagnosticsEngine(self, self.control_vector_runtime)
+        else:
+            self.diagnostics_engine = None
 
         after_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
         self.weight_load_mem_usage = before_avail_memory - after_avail_memory

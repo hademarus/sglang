@@ -933,6 +933,14 @@ class TokenizerControlMixin:
         errors = dict.fromkeys(r.message for r in results if not r.success)
         return RpcReqOutput(success=not errors, message="; ".join(errors))
 
+    async def diagnostics_rpc(self: TokenizerManager, obj: RpcReqInput) -> RpcReqOutput:
+        self.auto_create_handle_loop()
+        results = await self.rpc_communicator(obj)
+        errors = dict.fromkeys(r.message for r in results if not r.success)
+        if errors:
+            return RpcReqOutput(success=False, message="; ".join(errors))
+        return RpcReqOutput(success=True, message=results[0].message if results else "")
+
     async def checkpoint_state(self: TokenizerManager) -> CheckpointReqOutput:
         """The process checkpoint state of every DP rank, and whether prepare
         would be refused. See scheduler_components/checkpoint_manager.py."""

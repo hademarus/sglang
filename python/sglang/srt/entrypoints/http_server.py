@@ -2188,6 +2188,199 @@ async def list_control_vectors():
     }
 
 
+@app.get("/v1/diagnostics/info", response_class=ORJSONResponse)
+async def diagnostics_info():
+    """Tier 2 diagnostics: return live serving config, quant SHA-256, and supported sites."""
+    import hashlib
+    import json as _json
+    import sglang
+    from sglang.srt.diagnostics import compute_quant_sha256
+
+    tm = _global_state.tokenizer_manager
+    rpc_out = await tm.diagnostics_rpc(RpcReqInput(method="diagnostics_info", parameters={}))
+    worker_info = _json.loads(rpc_out.message) if (rpc_out.success and rpc_out.message) else {}
+    tok = tm.tokenizer
+    chat_tmpl = getattr(tok, "chat_template", None) if tok is not None else None
+    if isinstance(chat_tmpl, dict):
+        chat_tmpl = chat_tmpl.get("default") or next(iter(chat_tmpl.values()), None)
+    tmpl_sha = (
+        hashlib.sha256(chat_tmpl.encode("utf-8")).hexdigest()
+        if isinstance(chat_tmpl, str) and chat_tmpl
+        else ""
+    )
+    q_spec = str(worker_info.get("quant_spec") or getattr(tm.model_config, "quantization", "") or "bf16")
+    return {
+        "protocol_version": 1,
+        "engine": "sglang",
+        "engine_version": str(getattr(sglang, "__version__", "unknown")),
+        "server": "sglang",
+        "model_id": tm.served_model_name,
+        "quant_sha256": compute_quant_sha256(tm.model_path, q_spec),
+        "quant_spec": q_spec,
+        "num_layers": int(
+            worker_info.get("num_layers") or getattr(tm.model_config, "num_hidden_layers", 0)
+        ),
+        "hidden_size": int(
+            worker_info.get("hidden_size") or getattr(tm.model_config, "hidden_size", 0)
+        ),
+        "num_streams": 1,
+        "kv_cache_quant": str(worker_info.get("kv_cache_quant") or "fp16"),
+        "context_length": int(getattr(tm.model_config, "context_len", 8192)),
+        "supported_sites": worker_info.get("supported_sites") or ["residual_stream_post_layer"],
+        "supported_stream_modes": ["single", "mean"],
+        "chat_template_sha256": tmpl_sha,
+        "chat_template": chat_tmpl if isinstance(chat_tmpl, str) else None,
+        "reasoning_tags": ["<think>", "</think>"],
+    }
+
+
+@app.post("/v1/diagnostics/control_vectors", response_class=ORJSONResponse)
+async def diagnostics_register_control_vector(
+    request: Request,
+    name: Optional[str] = None,
+):
+    """Tier 2 diagnostics: fail-closed in-memory control vector registration across TP ranks."""
+    import base64 as _b64
+    import json as _json
+    from sglang.srt.control_vector import ControlVectorError, get_global_control_vector_registry
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    vec_name = name or request.headers.get("x-control-vector-name")
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        if not vec_name:
+            fn = form.get("name")
+            if isinstance(fn, str) and fn:
+                vec_name = fn
+        fitem = form.get("file")
+        if fitem is None or not hasattr(fitem, "read"):
+            return ORJSONResponse(status_code=400, content={"detail": "Missing 'file' field"})
+        raw_bytes = await fitem.read()
+    else:
+        raw_bytes = await request.body()
+
+    if not vec_name or not raw_bytes:
+        return ORJSONResponse(
+            status_code=400, content={"detail": "Missing 'name' or control vector payload"}
+        )
+
+    tm = _global_state.tokenizer_manager
+    try:
+        cv = get_global_control_vector_registry().register_bytes(
+            vec_name,
+            raw_bytes,
+            expected_hidden_size=getattr(tm.model_config, "hidden_size", None),
+            num_layers=getattr(tm.model_config, "num_hidden_layers", None),
+        )
+    except ControlVectorError as exc:
+        return ORJSONResponse(status_code=400, content={"detail": str(exc)})
+
+    rpc_out = await tm.diagnostics_rpc(
+        RpcReqInput(
+            method="diagnostics_control_vector_register",
+            parameters={
+                "name": vec_name,
+                "raw_bytes_b64": _b64.b64encode(raw_bytes).decode("ascii"),
+            },
+        )
+    )
+    if not rpc_out.success:
+        get_global_control_vector_registry().unregister(vec_name)
+        return ORJSONResponse(status_code=400, content={"detail": rpc_out.message})
+    return _json.loads(rpc_out.message) if rpc_out.message else {
+        "name": cv.name,
+        "content_sha256": cv.content_sha256,
+        "runtime_digest": cv.runtime_digest,
+        "layers": cv.sorted_layers,
+        "cache_isolated": True,
+        "provenance_warnings": cv.provenance_warnings,
+    }
+
+
+@app.delete("/v1/diagnostics/control_vectors/{name}", response_class=ORJSONResponse)
+async def diagnostics_unregister_control_vector(name: str):
+    """Tier 2 diagnostics: remove a registered control vector from memory."""
+    from sglang.srt.control_vector import get_global_control_vector_registry
+
+    existed = get_global_control_vector_registry().unregister(name)
+    tm = _global_state.tokenizer_manager
+    await tm.diagnostics_rpc(
+        RpcReqInput(method="diagnostics_control_vector_unregister", parameters={"name": name})
+    )
+    if not existed:
+        return ORJSONResponse(status_code=404, content={"detail": f"Control vector {name!r} not found"})
+    return {"deleted": True}
+
+
+@app.post("/v1/diagnostics/capture")
+async def diagnostics_capture(request: Request):
+    """Tier 2 diagnostics: capture multi-site FP32 activations as binary `.safetensors`."""
+    import base64 as _b64
+    import json as _json
+
+    body = await request.json()
+    tm = _global_state.tokenizer_manager
+    prompts = body.get("prompts") or []
+    tokenized = bool(body.get("tokenized", False))
+    prompt_ids: List[List[int]] = []
+    for p in prompts:
+        if tokenized:
+            prompt_ids.append([int(x) for x in _json.loads(p)])
+        else:
+            prompt_ids.append(tm.tokenizer.encode(p, add_special_tokens=False))
+    rpc_out = await tm.diagnostics_rpc(
+        RpcReqInput(
+            method="diagnostics_capture",
+            parameters={
+                "prompts_token_ids": prompt_ids,
+                "sites": body.get("sites") or ["residual_stream_post_layer"],
+                "layers": body.get("layers"),
+                "position": body.get("position", "last_prompt_token"),
+                "stream_mode": body.get("stream_mode", "single"),
+                "control_vector": body.get("control_vector"),
+            },
+        )
+    )
+    if not rpc_out.success:
+        return ORJSONResponse(status_code=400, content={"detail": rpc_out.message})
+    raw_st = _b64.b64decode(rpc_out.message)
+    return Response(content=raw_st, media_type="application/octet-stream")
+
+
+@app.post("/v1/diagnostics/logprobs", response_class=ORJSONResponse)
+async def diagnostics_logprobs(request: Request):
+    """Tier 2 diagnostics: exact FP64 teacher-forced top-k / fixed-support logprobs."""
+    import json as _json
+
+    body = await request.json()
+    tm = _global_state.tokenizer_manager
+    prompt = str(body.get("prompt") or "")
+    continuation = body.get("continuation")
+    prompt_ids = tm.tokenizer.encode(prompt, add_special_tokens=False)
+    cont_ids = (
+        tm.tokenizer.encode(continuation, add_special_tokens=False)
+        if continuation
+        else []
+    )
+    rpc_out = await tm.diagnostics_rpc(
+        RpcReqInput(
+            method="diagnostics_logprobs",
+            parameters={
+                "prompt_ids": prompt_ids,
+                "continuation_ids": cont_ids,
+                "top_k": int(body.get("top_k", 64)),
+                "max_positions": int(body.get("max_positions", 50)),
+                "include_prompt_nll": bool(body.get("include_prompt_nll", False)),
+                "control_vector": body.get("control_vector"),
+                "target_token_ids": body.get("target_token_ids"),
+            },
+        )
+    )
+    if not rpc_out.success:
+        return ORJSONResponse(status_code=400, content={"detail": rpc_out.message})
+    return _json.loads(rpc_out.message)
+
+
 @app.get("/v1/models/{model:path}", response_class=ORJSONResponse)
 async def retrieve_model(model: str):
     """Retrieves a model instance, providing basic information about the model."""

@@ -7372,6 +7372,23 @@ class Scheduler(
             f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
         )
 
+        if isinstance(recv_req.method, str) and recv_req.method.startswith("diagnostics_"):
+            error = None
+            payload = ""
+            try:
+                diag = getattr(self.tp_worker.model_runner, "diagnostics_engine", None)
+                if diag is None:
+                    raise RuntimeError("DiagnosticsEngine is not initialized on ModelRunner")
+                payload = diag.handle_rpc(recv_req.method, recv_req.parameters or {})
+            except Exception as e:
+                error = str(e)
+                logger.error(f"Failed diagnostics rpc {recv_req.method}: {error}")
+            errors = control_request_all_gather_object(error)
+            errors = [e for e in dict.fromkeys(errors) if e is not None]
+            if errors:
+                return RpcReqOutput(success=False, message="; ".join(errors))
+            return RpcReqOutput(success=True, message=payload)
+
         error = None
         try:
             if recv_req.method not in RPC_METHODS:
