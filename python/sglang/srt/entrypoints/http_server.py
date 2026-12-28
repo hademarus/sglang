@@ -2188,6 +2188,9 @@ async def list_control_vectors():
     }
 
 
+from sglang.srt.managers.io_struct import RpcReqInput
+
+
 @app.get("/v1/diagnostics/info", response_class=ORJSONResponse)
 async def diagnostics_info():
     """Tier 2 diagnostics: return live serving config, quant SHA-256, and supported sites."""

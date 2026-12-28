@@ -252,18 +252,29 @@ class DiagnosticsEngine:
             salt = encode_control_vector_salt(cv.name, cv.runtime_digest)
 
         # Build a minimal self-contained extend ForwardBatch using transient KV slots
+        import contextlib as _cl
+        from types import SimpleNamespace
+
         pool = self.model_runner.token_to_kv_pool_allocator
         req_pool = self.model_runner.req_to_token_pool
-        req_slot = req_pool.alloc(1)
+        dummy_req = SimpleNamespace(
+            req_pool_idx=None, inflight_middle_chunks=0, kv_committed_len=0
+        )
+        used_req_obj = False
+        try:
+            req_slot = req_pool.alloc([dummy_req])
+            used_req_obj = True
+        except TypeError:
+            req_slot = req_pool.alloc(1)
         if req_slot is None:
             raise RuntimeError("No free request pool slot for diagnostics forward")
+        req_idx = int(req_slot[0])
         kv_locs = pool.alloc(t_len)
         if kv_locs is None:
-            req_pool.free(req_slot[0])
+            req_pool.free(dummy_req if used_req_obj else req_idx)
             raise RuntimeError("Insufficient KV pool capacity for diagnostics forward")
 
         try:
-            req_idx = int(req_slot[0])
             req_pool.write((req_idx, slice(0, t_len)), kv_locs)
             fb = ForwardBatch(
                 forward_mode=ForwardMode.EXTEND,
@@ -271,9 +282,11 @@ class DiagnosticsEngine:
                 input_ids=input_ids,
                 req_pool_indices=torch.tensor([req_idx], dtype=torch.int32, device=device),
                 seq_lens=torch.tensor([t_len], dtype=torch.int32, device=device),
+                seq_lens_cpu=torch.tensor([t_len], dtype=torch.int32),
                 out_cache_loc=kv_locs,
                 seq_lens_sum=t_len,
-                return_logprob=return_logits,
+                is_extend_in_batch=True,
+                return_logprob=False,
                 positions=positions,
                 extend_num_tokens=t_len,
                 extend_seq_lens=torch.tensor([t_len], dtype=torch.int32, device=device),
@@ -288,8 +301,37 @@ class DiagnosticsEngine:
             self.model_runner.attn_backend.init_forward_metadata(fb)
             if self.cv_runtime is not None:
                 self.cv_runtime.prepare_forward(fb)
-            with torch.inference_mode():
-                out = self.model_runner.model.forward(
+            try:
+                from sglang.srt.model_executor.forward_context import (
+                    ForwardContext,
+                    forward_context,
+                )
+
+                _fc_ctx: Any = forward_context(
+                    ForwardContext(attn_backend=self.model_runner.attn_backend)
+                )
+            except Exception:
+                _fc_ctx = _cl.nullcontext()
+            with torch.inference_mode(), _fc_ctx:
+                model = self.model_runner.model
+                if hasattr(model, "model") and hasattr(model, "lm_head"):
+                    hidden = model.model(input_ids, positions, fb)
+                    if isinstance(hidden, tuple):
+                        hidden = hidden[0]
+                    if not return_logits:
+                        return None
+                    lm_head = model.lm_head
+                    if getattr(lm_head, "quant_method", None) is not None and hasattr(
+                        lm_head.quant_method, "apply"
+                    ):
+                        logits = lm_head.quant_method.apply(lm_head, hidden)
+                    else:
+                        logits = torch.matmul(hidden, lm_head.weight.t())
+                    vocab = int(
+                        getattr(self.model_runner.model_config, "vocab_size", logits.shape[-1])
+                    )
+                    return logits[..., :vocab]
+                out = model.forward(
                     input_ids=input_ids,
                     positions=positions,
                     forward_batch=fb,
@@ -297,15 +339,13 @@ class DiagnosticsEngine:
             if not return_logits:
                 return None
             if hasattr(out, "next_token_logits") and out.next_token_logits is not None:
-                if hasattr(out, "input_token_logprobs") and out.input_token_logprobs is not None:
-                    return out.next_token_logits
                 return out.next_token_logits
             return out
         finally:
             if self.cv_runtime is not None:
                 self.cv_runtime.clear_forward()
             pool.free(kv_locs)
-            req_pool.free(req_slot[0])
+            req_pool.free(dummy_req if used_req_obj else req_idx)
 
     def capture_hidden_states(
         self,
